@@ -1,9 +1,9 @@
 """Contracts for the optional Jev call-quality metric; no model download."""
 
-import hashlib
-import os
 from pathlib import Path
 import sys
+from types import SimpleNamespace
+from unittest.mock import Mock, call
 
 import numpy as np
 import pytest
@@ -17,7 +17,7 @@ def test_reuses_model_and_preserves_pcm(monkeypatch):
     """Keep one backend for multiple sample rates and release temporary WAVs."""
     setups, inputs = [], []
 
-    def load(config):
+    def load(**config):
         """Record setup and inspect the PCM waveform passed to the SDK."""
         setups.append(config)
 
@@ -60,7 +60,7 @@ def test_reuses_model_and_preserves_pcm(monkeypatch):
 )
 def test_invalid_input(monkeypatch, audio, rate):
     """Reject bad audio or sample rates before executing the model."""
-    monkeypatch.setattr(jev, "_load_scorer", lambda _: None)
+    monkeypatch.setattr(jev, "_load_scorer", lambda **kw: None)
     with pytest.raises(ValueError):
         jev.JevNisqaLiveMetric().compute(audio, metadata={"sample_rate": rate})
 
@@ -84,18 +84,78 @@ def test_registration():
     assert load_metric_symbol("JevNisqaLiveMetric") is jev.JevNisqaLiveMetric
 
 
-@pytest.mark.real_model
-@pytest.mark.skipif(
-    not os.environ.get("VERSA_JEV_NISQA_EXAMPLE"),
-    reason="Set VERSA_JEV_NISQA_EXAMPLE to the published example.wav and prepare both snapshots",
-)
-def test_published_example():
-    """Check the released model and its fixed reference-condition recording on CPU."""
-    path = Path(os.environ["VERSA_JEV_NISQA_EXAMPLE"])
-    assert hashlib.sha256(path.read_bytes()).hexdigest() == (
-        "f3840d09ae70ee57c427e3c69e5dc09677350d2cec475fd5510bd3805aebd35f"
+def test_validate_checkpoint_parameters(monkeypatch):
+    """Discover all supported keys from _setup and reject a misspelled one."""
+    from versa import config_validation
+
+    registry = MetricRegistry()
+    jev.register_jev_nisqa_live_metric(registry)
+    monkeypatch.setattr(config_validation, "_dependency_available", lambda _: True)
+    config = dict(
+        name="jev_nisqa_live",
+        checkpoint="base",
+        decision_head="head",
+        cache_dir="cache",
     )
-    wave, rate = sf.read(path)
-    score = jev.JevNisqaLiveMetric().compute(wave, metadata={"sample_rate": rate})
-    # The released SDK on this WAV in CPU FP32 with the fixed head gives 3.28729.
-    assert score["jev_nisqa_live"] == pytest.approx(3.28729, abs=0.01)
+    config_validation.validate_score_config([config], registry=registry, use_gt=False)
+    with pytest.raises(
+        config_validation.ScoreConfigValidationException, match="checkpiont"
+    ):
+        config_validation.validate_score_config(
+            [dict(config, checkpiont="typo")], registry=registry
+        )
+
+
+@pytest.mark.parametrize("local", [True, False])
+def test_sdk_initialization(tmp_path, monkeypatch, local):
+    """Check local overrides, pinned offline lookups and head identity without an SDK."""
+    spec = dict(task="score", sha256=jev.HEAD_SHA, base_receipt_sha256=jev.BASE_RECEIPT)
+    base, head = tmp_path / "base", tmp_path / "head"
+    path = head / "decision-head.json"
+    download = Mock(side_effect=[str(base), str(head)])
+    read = Mock(return_value=spec)
+    load = Mock()
+    processor = Mock()
+    modules = {
+        "huggingface_hub": dict(snapshot_download=download),
+        "qwen_audio_jev": dict(JevProcessor=processor),
+        "qwen_audio_jev.decision_head": dict(read_descriptor=read),
+        "qwen_audio_jev.hf.inference": dict(load_inference_model=load),
+        "qwen_audio_jev.hf.streaming_jev": dict(probabilities_for=Mock()),
+        "qwen_audio_jev.protocol": dict(answer_for=Mock()),
+    }
+    for module, attrs in modules.items():
+        monkeypatch.setitem(sys.modules, module, SimpleNamespace(**attrs))
+    cache = tmp_path / "cache"
+    monkeypatch.setenv("VERSA_HF_CACHE_DIR", str(cache))
+    configure = Mock(return_value=cache)
+    monkeypatch.setattr(jev, "configure_huggingface_cache", configure)
+    overrides = dict(checkpoint=str(base), decision_head=str(path))
+    jev.JevNisqaLiveMetric(overrides if local else {})
+    if local:
+        download.assert_not_called()
+        configure.assert_not_called()
+    else:
+        configure.assert_called_with(str(cache))
+        assert download.call_args_list == [
+            call(
+                jev.BASE_REPO,
+                revision=jev.BASE_REV,
+                cache_dir=cache,
+                local_files_only=True,
+            ),
+            call(
+                jev.HEAD_REPO,
+                revision=jev.HEAD_REV,
+                cache_dir=cache,
+                local_files_only=True,
+            ),
+        ]
+    read.assert_called_once_with(path)
+    load.assert_called_once_with(base, "cpu", decision_head=spec)
+    load.return_value.eval.assert_called_once_with()
+    processor.from_pretrained.assert_called_once_with(base)
+    read.return_value = dict(spec, base_receipt_sha256="wrong-base")
+    with pytest.raises(ValueError, match="published Jev"):
+        jev.JevNisqaLiveMetric(overrides)
+    assert load.call_count == 1

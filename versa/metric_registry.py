@@ -145,6 +145,11 @@ METRIC_MODULES = (
         ("OwsmLidMetric", "register_owsm_lid_metric"),
     ),
     MetricModuleSpec(
+        "versa.utterance_metrics.vox_profile",
+        ("VoxProfileMetric", "register_vox_profile_metric"),
+        "Please install Vox-Profile following docs/vox_profile.md",
+    ),
+    MetricModuleSpec(
         "versa.utterance_metrics.log_wmse",
         ("LogWmseMetric", "register_log_wmse_metric"),
         "Please install torch-log-wmse and retry",
@@ -168,6 +173,18 @@ METRIC_MODULES = (
     MetricModuleSpec(
         "versa.utterance_metrics.qwen_omni",
         ("QwenOmniMetric", "register_qwen_omni_metric"),
+    ),
+    MetricModuleSpec(
+        "versa.utterance_metrics.longcap",
+        ("LongCapCaptionMetric", "LongCapDiarizeMetric", "register_longcap_metric"),
+    ),
+    MetricModuleSpec(
+        "versa.utterance_metrics.caption_analysis",
+        (
+            "CaptionSimilarityMetric",
+            "LongCapDescriptorsMetric",
+            "register_caption_analysis_metric",
+        ),
     ),
     MetricModuleSpec(
         "versa.utterance_metrics.scoreq",
@@ -259,6 +276,11 @@ METRIC_MODULES = (
         "versa.utterance_metrics.sigmos",
         ("SigmosMetric", "register_sigmos_metric"),
         "Please install SigMOS dependencies and retry",
+    ),
+    MetricModuleSpec(
+        "versa.utterance_metrics.calmos",
+        ("CalmosMetric", "register_calmos_metric"),
+        "Please set up CAL-MOS following docs/pretrained_mos.md",
     ),
     MetricModuleSpec(
         "versa.utterance_metrics.whisqa",

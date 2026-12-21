@@ -4,20 +4,35 @@
 
 ## Run on CPU
 
-In a VERSA environment with a matching CPU PyTorch and TorchAudio installation, install the [published SDK 0.5.0](https://github.com/QwenAudio/Qwen-Audio-Jev/releases/tag/sdk-v0.5.0) and prepare its two pinned snapshots. The base and rating-head weights use the [CC BY-NC-SA 4.0 license](https://huggingface.co/FunAudioLLM/Qwen-Audio-3.1-Jev-Tiny/blob/63057b786f90c0faf5a98ffaa285e05c9bb76a5d/LICENSE), including its noncommercial condition. Enabling this metric requires obtaining the weights separately.
+Use a separate Python 3.12 environment with matching CPU builds of PyTorch and TorchAudio. From a checkout containing this metric, install VERSA and the [Jev SDK 0.6.1](https://github.com/QwenAudio/Qwen-Audio-Jev/releases/tag/sdk-v0.6.1). The SDK's `hf` extra pins **Transformers 5.3.0** and **NumPy 1.26.4**. Keep metrics requiring Transformers 4.x in another environment. These pins only apply to the optional SDK installation.
 
-```sh
-python -m pip install 'qwen-audio-jev[hf] @ https://github.com/QwenAudio/Qwen-Audio-Jev/releases/download/sdk-v0.5.0/qwen_audio_jev-0.5.0-py3-none-any.whl#sha256=511efc69d0aff5f65389ccd363914b06737fa90bacf99a31a0062daad7f48b6e'
-hf download FunAudioLLM/Qwen-Audio-3.1-Jev-Tiny --revision 63057b786f90c0faf5a98ffaa285e05c9bb76a5d
-hf download FunAudioLLM/Qwen-Audio-3.1-Jev-Tiny-NISQA-Live decision-head.json score.safetensors --revision 44048dff53a161e25160577a0824bc8c2974e3dd
-python -m versa.bin.scorer --score_config egs/separate_metrics/jev_nisqa_live.yaml --pred audio/ --io dir --output_file results.jsonl
+```bash
+python -m pip install .
+bash tools/install_jev_nisqa_live.sh
 ```
 
-Place mono WAV files in `audio/`. Scoring uses the local snapshots, loads the CPU model once per scorer process and verifies the rating head against its base. For an existing download, set `checkpoint` to the base directory and `decision_head` to the descriptor path in the example YAML. If using VERSA's `--cache_folder`, first download both snapshots with `hf download --cache-dir CACHE/huggingface`, where `CACHE` is that folder.
+The [installer](../tools/install_jev_nisqa_live.sh) checks the wheel digest and package compatibility. To use a downloaded wheel set `JEV_WHEEL` to its local path. Dependencies must be installed or available to pip. The installer does not download weights.
 
-The metric accepts a one-dimensional waveform and its original sample rate. The SDK resamples to 16 kHz using FFmpeg and scores the full recording if the audio and question together fit the released processor’s 2,048-token context. Six minutes already exceeds that budget. Longer inputs produce a failed metric in VERSA. Split them into shorter clips before scoring and interpret each clip’s rating separately. Both mono float audio in [-1, 1] and signed PCM16 are supported. The Python metric rejects multi-channel arrays; VERSA's file scorer selects the first channel before calling waveform metrics.
+Both checkpoints use [CC BY-NC-SA 4.0](https://huggingface.co/FunAudioLLM/Qwen-Audio-3.1-Jev-Tiny/blob/63057b786f90c0faf5a98ffaa285e05c9bb76a5d/LICENSE), including the noncommercial condition. Prepare the two fixed revisions in VERSA's shared Hugging Face cache and place mono WAV files under `audio/`.
 
-To check a prepared installation, set `VERSA_JEV_NISQA_EXAMPLE` to the local path of the [published example WAV](https://huggingface.co/FunAudioLLM/Qwen-Audio-3.1-Jev-Tiny-NISQA-Live/resolve/44048dff53a161e25160577a0824bc8c2974e3dd/example.wav) and run `pytest -q test/test_metrics/test_jev_nisqa_live.py -m real_model`. The reference-condition clip scores about 3.29 in CPU FP32.
+```bash
+export VERSA_HF_CACHE_DIR="$PWD/versa_cache/huggingface"
+hf download FunAudioLLM/Qwen-Audio-3.1-Jev-Tiny --revision 63057b786f90c0faf5a98ffaa285e05c9bb76a5d --cache-dir "$VERSA_HF_CACHE_DIR"
+hf download FunAudioLLM/Qwen-Audio-3.1-Jev-Tiny-NISQA-Live decision-head.json score.safetensors example.wav --revision 44048dff53a161e25160577a0824bc8c2974e3dd --cache-dir "$VERSA_HF_CACHE_DIR"
+versa-score --score_config egs/separate_metrics/jev_nisqa_live.yaml --pred audio/ --io dir --output_file results.jsonl --strict
+```
+
+Scoring reads local files only. It loads one CPU model per scorer process and checks the head against its base. With `--cache_folder CACHE`, prepare the snapshots in `CACHE/huggingface`. For explicit paths use `checkpoint` (base directory) and `decision_head` (JSON file) in the [example YAML](../egs/separate_metrics/jev_nisqa_live.yaml). The `cache_dir` setting applies to missing paths when `VERSA_HF_CACHE_DIR` is unset.
+
+Jev receives the original prediction and its sample rate even when the same run includes a lower-rate reference for STOI or PESQ. Paired metrics still use the aligned signals. Start a new output file if you previously scored mixed rates with the earlier adapter. The SDK resamples to 16 kHz using FFmpeg and scores the full recording if the audio and question together fit the released processor’s 2,048-token context. Six minutes already exceeds that budget. Longer inputs produce a failed metric in VERSA. Split them into shorter clips before scoring and interpret each clip’s rating separately. Both mono float audio in [-1, 1] and signed PCM16 are supported. The Python metric rejects multi-channel arrays; VERSA's file scorer selects the first channel before calling waveform metrics.
+
+## Check the installation
+
+From the checkout, with pytest installed and both snapshots prepared, run the optional test on the [published example](https://huggingface.co/FunAudioLLM/Qwen-Audio-3.1-Jev-Tiny-NISQA-Live/resolve/44048dff53a161e25160577a0824bc8c2974e3dd/example.wav). The reference-condition clip scores about 3.29 in CPU FP32.
+
+```bash
+VERSA_RUN_REAL_MODEL_TESTS=1 python -m pytest -q test/test_pipeline/test_jev_nisqa_live_real.py
+```
 
 ## Interpretation
 

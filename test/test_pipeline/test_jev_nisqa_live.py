@@ -19,7 +19,7 @@ def test_scorer_keeps_one_backend_for_two_rates(tmp_path, monkeypatch):
     cfg = yaml.safe_load(Path("egs/separate_metrics/jev_nisqa_live.yaml").read_text())
     inputs, loads = {}, []
 
-    def load(config):
+    def load(**config):
         """Report the waveform length after it passes through the file scorer."""
         loads.append(config)
 
@@ -54,7 +54,7 @@ def test_kaldi_pcm16_matches_wav_and_preserves_full_scale(tmp_path, monkeypatch)
         observed.append(sf.read(path)[0])
         return 3.25
 
-    monkeypatch.setattr(jev_nisqa_live, "_load_scorer", lambda config: score)
+    monkeypatch.setattr(jev_nisqa_live, "_load_scorer", lambda **config: score)
     scorer = VersaScorer()
     metrics = scorer.load_metrics(
         [{"name": "jev_nisqa_live"}], use_gt=False, use_gpu=False
@@ -70,3 +70,69 @@ def test_kaldi_pcm16_matches_wav_and_preserves_full_scale(tmp_path, monkeypatch)
     for samples in observed:
         np.testing.assert_array_equal(samples, pcm.astype(np.float64) / 32768)
     assert len(observed) == 2
+
+
+def test_reference_alignment_does_not_change_jev(tmp_path, monkeypatch):
+    """Send the original prediction to Jev and aligned signals to a paired metric."""
+    from versa import scorer_shared
+    from versa.definition import BaseMetric, MetricSuite
+
+    received = []
+    aligned = []
+
+    def load(**kwargs):
+        """Record exactly what the SDK would read from disk."""
+
+        def score(path):
+            """Use the rate as a visible proxy for the model input."""
+            waveform, rate = sf.read(path)
+            received.append((rate, waveform))
+            return rate / 16000
+
+        return score
+
+    class Paired(BaseMetric):
+        """Record inputs after normal pairwise sample rate alignment."""
+
+        def _setup(self):
+            """The probe needs no weights."""
+
+        def get_metadata(self):
+            """Use an existing paired metric descriptor."""
+            from versa.metric_metadata import _stoi_metadata
+
+            return _stoi_metadata("stoi", False)
+
+        def compute(self, predictions, references=None, metadata=None):
+            """Return a scalar after capturing the aligned pair."""
+            aligned.append((metadata["sample_rate"], predictions, references))
+            return 0.75
+
+    monkeypatch.setattr(jev_nisqa_live, "_load_scorer", load)
+    jev = jev_nisqa_live.JevNisqaLiveMetric()
+    scorer = VersaScorer()
+    name = "jev_nisqa_live"
+    mixed = MetricSuite({"stoi": Paired(), name: jev})
+    monkeypatch.setattr(scorer_shared, "_worker_metric_suite", mixed)
+    prediction = np.tile(np.array([-32768, 32767, 3, 0], dtype=np.int16), 12000)
+    reference = np.tile(np.array([-2048, 2048], dtype=np.int16), 8000)
+    path, ref = tmp_path / "pred.wav", tmp_path / "ref.wav"
+    sf.write(path, prediction, 48000)
+    sf.write(ref, reference, 16000)
+    for io, gen, gt in [
+        ("soundfile", str(path), str(ref)),
+        ("kaldi", (48000, prediction), (16000, reference)),
+    ]:
+        alone = scorer.score_utterances({"x": gen}, MetricSuite({name: jev}), io=io)[0]
+        together = scorer.score_utterances({"x": gen}, mixed, {"x": gt}, io=io)[0]
+        worker = scorer_shared._score_utterance_worker(
+            ("x", gen, gt, None, io, None, None)
+        )
+        assert alone[name] == together[name] == worker[name] == 3.0
+        assert together["stoi"] == worker["stoi"] == 0.75
+    assert len(received) == 6 and len(aligned) == 4
+    for rate, audio in received:
+        assert rate == 48000
+        np.testing.assert_array_equal(audio, prediction.astype(np.float64) / 32768)
+    for rate, pred, gt in aligned:
+        assert rate == len(pred) == len(gt) == 16000

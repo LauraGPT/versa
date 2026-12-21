@@ -5,6 +5,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from versa.definition import BaseMetric, MetricCategory, MetricMetadata, MetricType
+from versa.huggingface_cache import configure_huggingface_cache, get_hf_cache_dir
 
 BASE_REPO = "FunAudioLLM/Qwen-Audio-3.1-Jev-Tiny"
 BASE_REV = "63057b786f90c0faf5a98ffaa285e05c9bb76a5d"
@@ -16,7 +17,7 @@ CRITERIA = ["Very poor (1)", "Poor (2)", "Fair (3)", "Good (4)", "Excellent (5)"
 VALUES = [1, 2, 3, 4, 5]
 
 
-def _load_scorer(config):
+def _load_scorer(*, checkpoint, decision_head, cache_dir):
     """Open local assets or pinned cached snapshots, verify the head and load once."""
     try:
         from qwen_audio_jev import JevProcessor
@@ -31,21 +32,23 @@ def _load_scorer(config):
             "Install the Jev SDK and its HF extra; see docs/jev_nisqa_live.md"
         ) from exc
 
+    if not checkpoint or not decision_head:
+        cache_dir = configure_huggingface_cache(get_hf_cache_dir(cache_dir))
+
     def cached(repo, revision):
         """Locate a fixed revision without contacting the Hub."""
         return snapshot_download(
             repo,
             revision=revision,
-            cache_dir=config.get("cache_dir"),
+            cache_dir=cache_dir,
             local_files_only=True,
         )
 
-    base = Path(config.get("checkpoint") or cached(BASE_REPO, BASE_REV)).expanduser()
+    base = Path(checkpoint or cached(BASE_REPO, BASE_REV)).expanduser()
     descriptor = (
-        config.get("decision_head")
-        or Path(cached(HEAD_REPO, HEAD_REV)) / "decision-head.json"
+        decision_head or Path(cached(HEAD_REPO, HEAD_REV)) / "decision-head.json"
     )
-    spec = read_descriptor(descriptor)
+    spec = read_descriptor(Path(descriptor).expanduser())
     if (spec["task"], spec["sha256"], spec["base_receipt_sha256"]) != (
         "score",
         HEAD_SHA,
@@ -79,20 +82,28 @@ class JevNisqaLiveMetric(BaseMetric):
     """Predict a five-level listening quality rating from a single phone recording."""
 
     def _setup(self):
-        """Keep one CPU model and processor for the lifetime of this metric."""
-        self._score = _load_scorer(self.config)
+        """Load one CPU scorer from local files or the shared offline HF cache."""
+        self._score = _load_scorer(
+            checkpoint=self.config.get("checkpoint"),
+            decision_head=self.config.get("decision_head"),
+            cache_dir=self.config.get("cache_dir"),
+        )
 
     def compute(self, predictions, references=None, metadata=None):
         """Rate one mono waveform and return `jev_nisqa_live` (1–5, higher is better).
 
         Pass normalized floating point or signed PCM16 with a positive integer
         sample_rate in metadata (default 16000). Invalid samples raise ValueError.
-        No reference or transcript is needed. The SDK resamples the entire clip.
+        No reference or transcript is needed. The file scorer supplies the
+        original mono audio before alignment with any reference.
         """
         import numpy as np
         import soundfile as sf
 
-        rate = (metadata or {}).get("sample_rate", 16000)
+        metadata = metadata or {}
+        rate, predictions = metadata.get(
+            "original_audio", (metadata.get("sample_rate", 16000), predictions)
+        )
         if isinstance(rate, bool) or not isinstance(rate, Integral) or rate <= 0:
             raise ValueError("Jev requires a positive integer sample rate")
         waveform = np.asarray(predictions)
@@ -100,9 +111,6 @@ class JevNisqaLiveMetric(BaseMetric):
             raise ValueError("Jev requires a nonempty mono waveform")
         if waveform.dtype == np.int16:
             waveform = waveform.astype(np.float32) / 32768
-        elif (metadata or {}).get("source_dtype") == "int16":
-            # VERSA's file scorer divided PCM16 samples by 32767 in wav_normalize.
-            waveform = waveform * (32767 / 32768)
         if (
             waveform.dtype.kind != "f"
             or not np.isfinite(waveform).all()

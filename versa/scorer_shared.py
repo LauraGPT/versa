@@ -76,18 +76,19 @@ def _score_utterance_worker(utterance):
     key, gen_file, gt_file, text, io, pending, inputs = utterance
     scorer = VersaScorer(MetricRegistry())
 
-    gen_sr, gen_wav = load_audio(gen_file, io)
-    source_dtype = gen_wav.dtype.name
-    gen_wav = wav_normalize(gen_wav)
     metric_names = _worker_metric_suite.metrics.keys()
-    if not scorer._validate_audio(gen_wav, gen_sr, key, "generated", metric_names):
+    gen_sr, gen_wav, original = scorer._load_utterance_input(
+        gen_file, io, key, "generated", metric_names
+    )
+    if gen_wav is None:
         return None
 
     gt_wav, gt_sr = None, None
     if gt_file is not None:
-        gt_sr, gt_wav = load_audio(gt_file, io)
-        gt_wav = wav_normalize(gt_wav)
-        if not scorer._validate_audio(gt_wav, gt_sr, key, "ground truth", metric_names):
+        gt_sr, gt_wav, _ = scorer._load_utterance_input(
+            gt_file, io, key, "ground truth", metric_names
+        )
+        if gt_wav is None:
             return None
 
     gen_wav, gt_wav, gen_sr = scorer._align_sample_rates(gen_wav, gt_wav, gen_sr, gt_sr)
@@ -98,7 +99,7 @@ def _score_utterance_worker(utterance):
     return processor.process_batch(
         [
             UtteranceTask(
-                key, gen_wav, gt_wav, gen_sr, text, pending, None, inputs, source_dtype
+                key, gen_wav, gt_wav, gen_sr, text, pending, None, inputs, original
             )
         ]
     )[0]
@@ -106,7 +107,7 @@ def _score_utterance_worker(utterance):
 
 def audio_loader_setup(audio, io):
     # get ready compute embeddings
-    """Build an utterance mapping from a Kaldi SCP, soundfile SCP, or directory.
+    """Build a keyed utterance mapping from audio paths or saved captions.
 
     Kaldi entries load lazily. Soundfile SCP values are paths; command pipes
     raise ValueError and require the Kaldi interface instead."""
@@ -114,6 +115,10 @@ def audio_loader_setup(audio, io):
         audio_files = kaldi_io.load_scp(audio)
     elif io == "dir":
         audio_files = find_files(audio)
+    elif io == "caption_jsonl":
+        from versa.caption_io import read_captions
+
+        return read_captions(Path(audio), allow_plain=True)
     elif io == "soundfile":
         audio_files = {}
         with open(audio) as f:
@@ -180,6 +185,8 @@ def _metric_cache_namespace(metric_name, metric_config=None):
         "pam",
     }:
         return "huggingface"
+    if name in {"caption_similarity", "longcap_descriptors"}:
+        return "longcap_caption"
     if name in {"asr_matching", "speaking_rate", "whisper_wer"}:
         return "whisper"
     if name in {
@@ -432,7 +439,7 @@ def _score_with_status(
     """Compute the pending metrics of one item and record their outcomes.
 
     Every attempted metric contributes a completion entry naming its status and
-    identity. A failed or abstaining metric keeps a null value so reports still
+    identity. A metric with no output keeps a null value so reports still
     discover the field. The result is merged into ``existing`` so previously
     successful metrics survive a partial rerun."""
     utt_score = {"key": key}
@@ -628,12 +635,12 @@ class UtteranceTask(NamedTuple):
     key: str
     gen_wav: Any
     gt_wav: Any
-    sample_rate: int
+    sample_rate: Optional[int]
     text: Optional[str] = None
     pending: Optional[Any] = None
     existing: Optional[Dict[str, Any]] = None
     inputs: Optional[str] = None
-    source_dtype: Optional[str] = None
+    original_audio: Optional[tuple] = None
 
 
 class ScoreProcessor:
@@ -687,8 +694,8 @@ class ScoreProcessor:
                 "text": task.text,
                 "general_cache": {"whisper_hyp_text": None},
             }
-            if task.source_dtype is not None:
-                metadata["source_dtype"] = task.source_dtype
+            if task.original_audio is not None:
+                metadata["original_audio"] = task.original_audio
             utt_score = _score_with_status(
                 self.metric_suite,
                 task.key,
@@ -898,18 +905,11 @@ class VersaScorer:
                     self.logger.debug("Skipping completed utterance %s", key)
                     continue
 
-                # Step1: Load and validate generated audio
-                gen_sr, gen_wav = load_audio(gen_files[key], io)
-                source_dtype = gen_wav.dtype.name
-                gen_wav = wav_normalize(gen_wav)
-
-                if not self._validate_audio(
-                    gen_wav,
-                    gen_sr,
-                    key,
-                    "generated",
-                    metric_suite.metrics.keys(),
-                ):
+                # Step1: Load and validate the prediction.
+                gen_sr, gen_wav, original = self._load_utterance_input(
+                    gen_files[key], io, key, "generated", metric_suite.metrics.keys()
+                )
+                if gen_wav is None:
                     _record_skip(run_status)
                     continue
 
@@ -923,16 +923,14 @@ class VersaScorer:
                         _record_skip(run_status)
                         continue
 
-                    gt_sr, gt_wav = load_audio(gt_files[key], io)
-                    gt_wav = wav_normalize(gt_wav)
-
-                    if not self._validate_audio(
-                        gt_wav,
-                        gt_sr,
+                    gt_sr, gt_wav, _ = self._load_utterance_input(
+                        gt_files[key],
+                        io,
                         key,
                         "ground truth",
                         metric_suite.metrics.keys(),
-                    ):
+                    )
+                    if gt_wav is None:
                         _record_skip(run_status)
                         continue
 
@@ -958,7 +956,7 @@ class VersaScorer:
                     pending_by_key.get(key),
                     existing_scores.get(key),
                     input_signatures.get(key),
-                    source_dtype,
+                    original,
                 )
                 cache_info.append(utterance_info)
 
@@ -1426,6 +1424,23 @@ class VersaScorer:
                 yaml.dump(score_info, f)
 
         return score_info
+
+    def _load_utterance_input(self, value, io, key, role, metric_names):
+        """Return rate, validated input and optional pre-alignment prediction.
+
+        Preserve the first channel before normalization for Jev. Pairwise
+        metrics still use the usual normalized and rate-aligned waveforms.
+        """
+        if io == "caption_jsonl":
+            return None, value, None
+        sample_rate, raw = load_audio(value, io)
+        waveform = wav_normalize(raw)
+        if not self._validate_audio(waveform, sample_rate, key, role, metric_names):
+            return sample_rate, None, None
+        original = None
+        if role == "generated" and "jev_nisqa_live" in metric_names:
+            original = (sample_rate, raw[:, 0] if raw.ndim > 1 else raw)
+        return sample_rate, waveform, original
 
     def _validate_audio(
         self,
